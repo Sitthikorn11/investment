@@ -5,14 +5,26 @@ const storedToken = localStorage.getItem('token');
 
 export const store = reactive({
   currentView: 'dashboard',
-  selectedSymbol: 'BTCUSDT',
+  selectedSymbol: localStorage.getItem('selectedSymbol') || 'BTCUSDT',
   livePrice: 0,
   livePrices: {},
   priceChangePercent: 0,
   isPriceUp: true,
   
+  // Mobile UI State
+  sidebarOpen: false,
+
+  // Notifications
+  notifications: [],
+
   // WebSocket reference
   ws: null,
+  mockTickInterval: null,
+  
+  // Auto-Pilot
+  autoPilotInterval: null,
+  autoPilotLogs: [],
+  isAutoPilotActive: false,
   
   // Auth State
   user: storedUser ? JSON.parse(storedUser) : null,
@@ -22,7 +34,8 @@ export const store = reactive({
   // Preferences State
   preferences: {
     limit: 100,
-    showMA: true
+    showMA: true,
+    showBB: false,
   },
   
   // Paper Trading State
@@ -34,55 +47,96 @@ export const store = reactive({
   
   setView(view) {
     this.currentView = view;
+    // Auto-close sidebar when navigating on mobile
+    this.sidebarOpen = false;
+  },
+
+  addNotification(type, message) {
+    const id = Date.now();
+    this.notifications.push({ id, type, message });
+    setTimeout(() => {
+      this.removeNotification(id);
+    }, 3000);
+  },
+
+  removeNotification(id) {
+    this.notifications = this.notifications.filter(n => n.id !== id);
+  },
+
+  toggleSidebar(show) {
+    if (show !== undefined) {
+      this.sidebarOpen = show;
+    } else {
+      this.sidebarOpen = !this.sidebarOpen;
+    }
   },
 
   async setSymbol(symbol) {
     this.selectedSymbol = symbol;
-    this.livePrice = this.livePrices[symbol] || 0; 
+    localStorage.setItem('selectedSymbol', symbol);
+    this.livePrice = this.livePrices[symbol] || 0;
     
+    if (this.mockTickInterval) {
+      clearInterval(this.mockTickInterval);
+      this.mockTickInterval = null;
+    }
+
     // Fetch initial price instantly to avoid waiting for WebSocket tick
-    try {
-      const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
-      if (res.ok) {
-        const data = await res.json();
-        this.updateLivePrice(parseFloat(data.price), this.priceChangePercent);
-        this.livePrices[symbol] = parseFloat(data.price);
+    if (symbol.endsWith('USDT')) {
+      // Fetch initial price instantly to avoid waiting for WebSocket tick
+      try {
+        const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
+        if (res.ok) {
+          const data = await res.json();
+          this.updateLivePrice(parseFloat(data.price), this.priceChangePercent);
+          this.livePrices[symbol] = parseFloat(data.price);
+        }
+      } catch (e) {
+        console.warn('Failed to fetch initial symbol price', e);
       }
-    } catch (e) {
-      console.warn('Failed to fetch initial symbol price', e);
+      
+      // Reconnect WebSocket to the new symbol stream
+      this.connectWebSocket();
+    } else {
+      // Mock assets (AAPL, GC=F, etc.) will just use the last candle from historical data
+      // which is handled in PriceChart.vue's fetchChartData
+      this.updateLivePrice(this.livePrices[symbol] || 0, 0);
+
+      // Setup mock ticker for non-crypto assets
+      this.mockTickInterval = setInterval(() => {
+        if (this.livePrice > 0) {
+          // Jiggle price between -0.05% and +0.05%
+          const change = 1 + ((Math.random() - 0.5) * 0.001);
+          const newPrice = this.livePrice * change;
+          // Randomly fluctuate the percentage as well
+          const mockPercent = this.priceChangePercent + ((Math.random() - 0.5) * 0.1);
+          this.updateLivePrice(newPrice, mockPercent);
+        }
+      }, 2000);
     }
   },
 
   connectWebSocket() {
     this.disconnectWebSocket();
-    this.ws = new WebSocket('wss://stream.binance.com/ws/!ticker@arr');
+    
+    // Only connect WebSocket for Binance pairs
+    if (!this.selectedSymbol || !this.selectedSymbol.endsWith('USDT')) {
+      return;
+    }
+
+    const stream = this.selectedSymbol.toLowerCase() + '@ticker';
+    this.ws = new WebSocket(`wss://stream.binance.com:9443/ws/${stream}`);
     
     this.ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (Array.isArray(data)) {
-        const watchedSymbols = new Set();
-        watchedSymbols.add(this.selectedSymbol);
-        if (this.paperPortfolio && this.paperPortfolio.positions) {
-          this.paperPortfolio.positions.forEach(p => {
-            if (p.asset && p.asset.symbol) {
-              watchedSymbols.add(p.asset.symbol);
-            }
-          });
-        }
-        
-        data.forEach(ticker => {
-          if (watchedSymbols.has(ticker.s)) {
-            this.livePrices[ticker.s] = parseFloat(ticker.c);
-            if (ticker.s === this.selectedSymbol) {
-              this.updateLivePrice(parseFloat(ticker.c), parseFloat(ticker.P));
-            }
-          }
-        });
+      const ticker = JSON.parse(event.data);
+      if (ticker.s === this.selectedSymbol) {
+        this.livePrices[ticker.s] = parseFloat(ticker.c);
+        this.updateLivePrice(parseFloat(ticker.c), parseFloat(ticker.P));
       }
     };
     
     this.ws.onerror = (error) => {
-      console.error('Global WebSocket Error:', error);
+      console.error('WebSocket Error:', error);
     };
   },
 
@@ -90,6 +144,10 @@ export const store = reactive({
     if (this.ws) {
       this.ws.close();
       this.ws = null;
+    }
+    if (this.mockTickInterval) {
+      clearInterval(this.mockTickInterval);
+      this.mockTickInterval = null;
     }
   },
 
@@ -100,6 +158,11 @@ export const store = reactive({
 
   setShowMA(show) {
     this.preferences.showMA = show;
+    this.savePreferences();
+  },
+
+  setShowBB(show) {
+    this.preferences.showBB = show;
     this.savePreferences();
   },
   
@@ -126,7 +189,7 @@ export const store = reactive({
     localStorage.removeItem('user');
     localStorage.removeItem('token');
     // Reset to defaults
-    this.preferences = { limit: 100, showMA: true };
+    this.preferences = { limit: 100, showMA: true, showBB: false };
   },
 
   toggleAuthModal(show = true) {
@@ -149,6 +212,7 @@ export const store = reactive({
         if (data.settings) {
           this.preferences.limit = data.settings.default_limit || 100;
           this.preferences.showMA = data.settings.show_ma ?? true;
+          this.preferences.showBB = data.settings.show_bb ?? false;
         }
       }
     } catch (e) {
@@ -169,7 +233,8 @@ export const store = reactive({
         body: JSON.stringify({
           settings: {
             default_limit: this.preferences.limit,
-            show_ma: this.preferences.showMA
+            show_ma: this.preferences.showMA,
+            show_bb: this.preferences.showBB
           }
         })
       });
@@ -258,6 +323,73 @@ export const store = reactive({
       }
     } catch (e) {
       console.error('Failed to reset account', e);
+    }
+  },
+
+  async executeAutoPilot(symbol) {
+    if (!this.token) return { success: false, error: 'Unauthenticated' };
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/v1/user/paper-trading/auto-pilot/execute', {
+        method: 'POST',
+        headers: { 
+          'Authorization': `Bearer ${this.token}`, 
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify({ symbol })
+      });
+      const data = await res.json();
+      
+      const time = new Date().toLocaleTimeString();
+      let logMsg = `[${time}] ${data.reason || data.error}`;
+      
+      this.autoPilotLogs.unshift({
+        id: Date.now(),
+        message: logMsg,
+        action: data.action || 'error'
+      });
+      
+      // Keep only last 20 logs
+      if (this.autoPilotLogs.length > 20) {
+        this.autoPilotLogs.pop();
+      }
+
+      if (data.success && (data.action === 'buy' || data.action === 'sell')) {
+        this.fetchPortfolio();
+        this.addNotification('success', `AI Auto-Pilot executed ${data.action.toUpperCase()} on ${symbol}`);
+      }
+
+      return data;
+    } catch (e) {
+      console.error('AI Auto-Pilot Error', e);
+      return { success: false, error: e.message };
+    }
+  },
+  
+  toggleAutoPilot(symbol) {
+    this.isAutoPilotActive = !this.isAutoPilotActive;
+    
+    if (this.isAutoPilotActive) {
+      this.autoPilotLogs.unshift({
+        id: Date.now(),
+        message: `[${new Date().toLocaleTimeString()}] System initialized. Target asset: ${symbol}`,
+        action: 'info'
+      });
+      
+      this.autoPilotInterval = setInterval(() => {
+        this.executeAutoPilot(symbol);
+      }, 5000);
+      
+    } else {
+      if (this.autoPilotInterval) {
+        clearInterval(this.autoPilotInterval);
+        this.autoPilotInterval = null;
+      }
+      this.autoPilotLogs.unshift({
+        id: Date.now(),
+        message: `[${new Date().toLocaleTimeString()}] System shutting down. Auto-Pilot OFF.`,
+        action: 'info'
+      });
     }
   }
 });

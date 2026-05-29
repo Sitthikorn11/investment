@@ -42,12 +42,15 @@ const submitTrade = async () => {
   const res = await store.executeTrade(store.selectedSymbol, tradeType.value, amountUsdt.value, stopLoss.value, takeProfit.value);
   
   if (res.success) {
-    successMsg.value = `Successfully executed ${tradeType.value.toUpperCase()} for $${amountUsdt.value} of ${store.selectedSymbol}`;
+    const msg = `Successfully executed ${tradeType.value.toUpperCase()} for $${amountUsdt.value} of ${store.selectedSymbol}`;
+    successMsg.value = msg;
+    store.addNotification('success', msg);
     amountUsdt.value = 100; // reset
     stopLoss.value = null;
     takeProfit.value = null;
   } else {
     errorMsg.value = res.error;
+    store.addNotification('error', res.error);
   }
   
   loading.value = false;

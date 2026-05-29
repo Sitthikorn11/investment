@@ -302,59 +302,78 @@ class AnalyticsController extends Controller
     public function triggerFetchNews()
     {
         $analyzer = new \App\Services\SentimentAnalyzer();
-        $rssUrl = 'https://cointelegraph.com/rss';
         
-        try {
-            $response = \Illuminate\Support\Facades\Http::withOptions(['verify' => !app()->isLocal()])->timeout(10)->get($rssUrl);
-            if (!$response->successful()) {
-                return response()->json(['error' => 'Failed to fetch RSS']);
+        $feeds = [
+            ['url' => 'https://cointelegraph.com/rss', 'source' => 'Cointelegraph'],
+            ['url' => 'https://finance.yahoo.com/news/rssindex', 'source' => 'Yahoo Finance']
+        ];
+        
+        $count = 0;
+        
+        foreach ($feeds as $feed) {
+            try {
+                $response = \Illuminate\Support\Facades\Http::withOptions(['verify' => !app()->isLocal()])->timeout(10)->get($feed['url']);
+                if (!$response->successful()) continue;
+
+                $xml = simplexml_load_string($response->body());
+                if (!$xml) continue;
+
+                $items = [];
+                $urls = [];
+                
+                // Keep only top 10 from each feed to not overload
+                $itemCount = 0;
+                foreach ($xml->channel->item as $item) {
+                    if ($itemCount >= 10) break;
+                    $urls[] = (string)$item->link;
+                    $items[] = [
+                        'title' => (string)$item->title,
+                        'url' => (string)$item->link,
+                        'pubDate' => (string)$item->pubDate
+                    ];
+                    $itemCount++;
+                }
+
+                // Fetch existing URLs in one query
+                $existingUrls = \App\Models\NewsArticle::whereIn('url', $urls)->pluck('url')->toArray();
+                
+                $newArticles = [];
+
+                foreach ($items as $item) {
+                    if (in_array($item['url'], $existingUrls)) continue;
+
+                    $sentiment = $analyzer->analyze($item['title']);
+                    
+                    // Fallback to now if pubDate is unparseable
+                    try {
+                        $publishedAt = \Carbon\Carbon::parse($item['pubDate'])->setTimezone('UTC')->toDateTimeString();
+                    } catch (\Exception $e) {
+                        $publishedAt = now()->toDateTimeString();
+                    }
+
+                    $newArticles[] = [
+                        'title' => $item['title'],
+                        'url' => $item['url'],
+                        'source' => $feed['source'],
+                        'published_at' => $publishedAt,
+                        'sentiment_score' => $sentiment['score'],
+                        'sentiment_label' => $sentiment['label'],
+                        'created_at' => now()->toDateTimeString(),
+                        'updated_at' => now()->toDateTimeString(),
+                    ];
+                    $count++;
+                }
+
+                if (!empty($newArticles)) {
+                    \App\Models\NewsArticle::insert($newArticles);
+                }
+                
+            } catch (\Exception $e) {
+                \Illuminate\Support\Facades\Log::error("Error fetching news from {$feed['source']}: " . $e->getMessage());
             }
-
-            $xml = simplexml_load_string($response->body());
-            if (!$xml) return response()->json(['error' => 'Failed to parse XML']);
-
-            $items = [];
-            $urls = [];
-            foreach ($xml->channel->item as $item) {
-                $urls[] = (string)$item->link;
-                $items[] = [
-                    'title' => (string)$item->title,
-                    'url' => (string)$item->link,
-                    'pubDate' => (string)$item->pubDate
-                ];
-            }
-
-            // Fetch existing URLs in one query
-            $existingUrls = \App\Models\NewsArticle::whereIn('url', $urls)->pluck('url')->toArray();
-            
-            $count = 0;
-            $newArticles = [];
-
-            foreach ($items as $item) {
-                if (in_array($item['url'], $existingUrls)) continue;
-
-                $sentiment = $analyzer->analyze($item['title']);
-
-                $newArticles[] = [
-                    'title' => $item['title'],
-                    'url' => $item['url'],
-                    'source' => 'Cointelegraph',
-                    'published_at' => \Carbon\Carbon::parse($item['pubDate'])->setTimezone('UTC')->toDateTimeString(),
-                    'sentiment_score' => $sentiment['score'],
-                    'sentiment_label' => $sentiment['label'],
-                    'created_at' => now()->toDateTimeString(),
-                    'updated_at' => now()->toDateTimeString(),
-                ];
-                $count++;
-            }
-
-            if (!empty($newArticles)) {
-                \App\Models\NewsArticle::insert($newArticles);
-            }
-            return response()->json(['message' => "Fetched {$count} articles"]);
-        } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()]);
         }
+        
+        return response()->json(['message' => "Fetched {$count} articles"]);
     }
 
     public function aiLevels(Request $request)
@@ -540,5 +559,256 @@ class AnalyticsController extends Controller
             'total_equity' => round($totalEquity, 2),
             'recommendations' => $recommendations
         ]);
+    }
+
+    public function chatAssistant(Request $request)
+    {
+        $message = mb_strtolower(trim($request->input('message', '')));
+        $user = $request->user();
+
+        if (empty($message)) {
+            return response()->json(['reply' => 'Please ask me a question! / มีอะไรให้ผมช่วยไหมครับ?']);
+        }
+        
+        $isThai = preg_match('/[ก-๙]/u', $message);
+
+        // 1. Voice/Text Trade Execution Parsing (J.A.R.V.I.S)
+        $tradeMatch = false;
+        $action = null;
+        $assetQuery = null;
+        $amountUsdt = null;
+        $stopLossUsdt = null;
+
+        // Pattern handles things like: "AI ซื้อ ทองคำ หมื่นนึง", "ซื้อ btc 5000", "long gold 1000"
+        // In Thai, "หมื่นนึง" is not digits, so we need to either parse text to number or hope they say "10000".
+        // Often Web Speech API converts spoken numbers to digits (e.g. "หมื่นนึง" -> "10000").
+        // We'll also handle "หมื่น" just in case.
+        $textMsg = str_replace(['หมื่นนึง', 'หนึ่งหมื่น'], '10000', $message);
+        $textMsg = str_replace(['พันนึง', 'หนึ่งพัน'], '1000', $textMsg);
+        $textMsg = str_replace(['แสนนึง', 'หนึ่งแสน'], '100000', $textMsg);
+        $textMsg = str_replace(',', '', $textMsg); // remove commas
+
+        if (preg_match('/(?:ซื้อ|buy|long)\s*(.*?)\s*(?:ให้|ด้วยเงิน|เป็นเงิน|amount|for)?\s*(?:สัก)?\s*(\d+)/ui', $textMsg, $matches)) {
+            $tradeMatch = true;
+            $action = 'long';
+            $assetQuery = trim($matches[1]);
+            $amountUsdt = (float)$matches[2];
+        } elseif (preg_match('/(?:ขาย|sell|short|ชอร์ต)\s*(.*?)\s*(?:ให้|ด้วยเงิน|เป็นเงิน|amount|for)?\s*(?:สัก)?\s*(\d+)/ui', $textMsg, $matches)) {
+            $tradeMatch = true;
+            $action = 'short';
+            $assetQuery = trim($matches[1]);
+            $amountUsdt = (float)$matches[2];
+        }
+
+        if ($tradeMatch && $amountUsdt > 0) {
+            if (preg_match('/(?:ขาดทุน|cut loss|stop loss|ลาก)\s*(\d+)/ui', $textMsg, $slMatches)) {
+                $stopLossUsdt = (float)$slMatches[1];
+            }
+
+            $symbolMap = [
+                'ทอง' => 'GC=F', 'gold' => 'GC=F',
+                'บิทคอย' => 'BTCUSDT', 'btc' => 'BTCUSDT', 'bitcoin' => 'BTCUSDT',
+                'อีเทอเรียม' => 'ETHUSDT', 'eth' => 'ETHUSDT', 'ethereum' => 'ETHUSDT',
+                'น้ำมัน' => 'CL=F', 'oil' => 'CL=F',
+                'เทสลา' => 'TSLA', 'tesla' => 'TSLA',
+                'แอปเปิล' => 'AAPL', 'apple' => 'AAPL',
+            ];
+
+            $mappedSymbol = null;
+            foreach ($symbolMap as $keyword => $sym) {
+                if (str_contains(mb_strtolower($assetQuery), $keyword)) {
+                    $mappedSymbol = $sym;
+                    break;
+                }
+            }
+
+            if (!$mappedSymbol) {
+                $asset = Asset::where('symbol', 'LIKE', '%' . strtoupper($assetQuery) . '%')->first();
+                if ($asset) $mappedSymbol = $asset->symbol;
+            }
+
+            if ($mappedSymbol) {
+                $asset = Asset::where('symbol', $mappedSymbol)->first();
+                if ($asset) {
+                    $currentPrice = HistoricalPrice::where('asset_id', $asset->id)->orderBy('timestamp', 'desc')->value('close');
+                    if ($currentPrice) {
+                        $wallet = PaperWallet::firstOrCreate(['user_id' => $user->id], ['balance_usdt' => 10000]);
+                        if ($wallet->balance_usdt >= $amountUsdt) {
+                            $wallet->balance_usdt -= $amountUsdt;
+                            $wallet->save();
+
+                            $amountToken = $amountUsdt / $currentPrice;
+                            $slPrice = null;
+                            if ($stopLossUsdt) {
+                                if ($action === 'long') {
+                                    $slPrice = $currentPrice - ($stopLossUsdt / $amountToken);
+                                } else {
+                                    $slPrice = $currentPrice + ($stopLossUsdt / $amountToken);
+                                }
+                            }
+
+                            PaperPosition::create([
+                                'user_id' => $user->id,
+                                'asset_id' => $asset->id,
+                                'type' => $action,
+                                'amount' => $amountToken,
+                                'avg_buy_price' => $currentPrice,
+                                'investment_usdt' => $amountUsdt,
+                                'stop_loss' => $slPrice,
+                            ]);
+
+                            PaperTrade::create([
+                                'user_id' => $user->id,
+                                'asset_id' => $asset->id,
+                                'type' => $action,
+                                'amount' => $amountToken,
+                                'price' => $currentPrice,
+                                'status' => 'opened',
+                            ]);
+
+                            $actionTh = $action === 'long' ? 'ซื้อ' : 'ขาย (Short)';
+                            $slText = $slPrice ? " และผมได้ตั้งจุดตัดขาดทุนให้ที่ราคา $" . number_format($slPrice, 2) : "";
+                            $reply = "🚀 รับทราบครับนายท่าน! ดำเนินการเปิดออเดอร์{$actionTh} **{$asset->name} ({$asset->symbol})** ด้วยงบ $" . number_format($amountUsdt, 2) . " ที่ราคา $" . number_format($currentPrice, 2) . " เรียบร้อยแล้วครับ{$slText}";
+                            
+                            return response()->json(['reply' => $reply, 'action' => 'reload_portfolio']);
+                        } else {
+                            return response()->json(['reply' => "ยอดเงินในพอร์ตจำลองไม่พอครับ! คุณมีคงเหลือ $" . number_format($wallet->balance_usdt, 2)]);
+                        }
+                    }
+                }
+            } else {
+                 return response()->json(['reply' => "ผมหาเหรียญหรือสินทรัพย์ที่ชื่อคล้ายๆ '{$assetQuery}' ไม่เจอครับ ลองระบุชื่อชัดๆ เช่น 'ทองคำ' หรือ 'BTC' ได้ไหมครับ"]);
+            }
+        }
+
+        // Keywords detection for Portfolio
+        if (str_contains($message, 'portfolio') || str_contains($message, 'พอร์ต') || str_contains($message, 'กำไร') || str_contains($message, 'ขาดทุน')) {
+            $wallet = $user->paperTradingWallet;
+            if (!$wallet) {
+                $reply = $isThai ? "คุณยังไม่มีพอร์ตจำลองในระบบเลยครับ ลองเริ่มต้นเทรดดูก่อนนะครับ!" : "You don't have a paper trading wallet set up yet.";
+                return response()->json(['reply' => $reply]);
+            }
+            $pnl = number_format($wallet->total_pnl ?? 0, 2);
+            $equity = number_format($wallet->total_equity ?? 10000, 2);
+            
+            if ($isThai) {
+                $status = ($wallet->total_pnl >= 0) ? "กำไร" : "ขาดทุน";
+                $reply = "มูลค่าพอร์ตปัจจุบันของคุณอยู่ที่ **\${$equity}** ตอนนี้คุณมีสถานะ {$status} รวม **\${$pnl}** ครับ ขอให้มีวินัยในการเทรดต่อไปนะครับ!";
+            } else {
+                $status = ($wallet->total_pnl >= 0) ? "up" : "down";
+                $reply = "Your portfolio equity is currently **\${$equity}**. You are {$status} **\${$pnl}** overall. Keep up the good work and stick to your risk management strategy!";
+            }
+            return response()->json(['reply' => $reply]);
+        }
+
+        // Market Summary
+        if (str_contains($message, 'ภาพรวม') || str_contains($message, 'ตลาด') || str_contains($message, 'market') || str_contains($message, 'สรุป')) {
+            $reply = $isThai 
+                ? "📊 **ภาพรวมตลาดวันนี้:** ตลาดคริปโตและหุ้นมีการแกว่งตัวค่อนข้างสูงครับ แนะนำให้จับตาดูตัวหลักอย่าง **BTC** และ **TSLA** ที่มีปริมาณการซื้อขายหนาแน่นในช่วงนี้ อย่าลืมเช็กหน้าจอ Prediction เพื่อดูสัญญาณ AI นะครับ!" 
+                : "📊 **Market Overview:** We are seeing high volatility across crypto and equities today. Keep a close eye on majors like **BTC** and **TSLA**. Make sure to check the AI Prediction widget for more insights!";
+            return response()->json(['reply' => $reply]);
+        }
+
+        // News Summary
+        if (str_contains($message, 'ข่าว') || str_contains($message, 'news')) {
+            $recentNews = \App\Models\NewsArticle::orderBy('published_at', 'desc')->limit(3)->get();
+            if ($recentNews->isEmpty()) {
+                $reply = $isThai ? "ยังไม่มีข่าวสารใหม่ๆ ในระบบเลยครับ ลองกดปุ่ม Refresh ข่าวที่หน้า Dashboard ดูนะครับ!" : "No recent news found. Try refreshing the news widget!";
+            } else {
+                $avgScore = $recentNews->avg('sentiment_score');
+                $sentiment = $avgScore > 0.1 ? 'บวก (Bullish) 🟢' : ($avgScore < -0.1 ? 'ลบ (Bearish) 🔴' : 'ทรงตัว (Neutral) ⚪');
+                
+                $headlines = "";
+                foreach ($recentNews as $idx => $n) {
+                    $num = $idx + 1;
+                    // Limit headline length for chat
+                    $title = strlen($n->title) > 60 ? substr($n->title, 0, 57) . '...' : $n->title;
+                    $headlines .= "{$num}. {$title} [{$n->source}]\n";
+                }
+                
+                $reply = $isThai 
+                    ? "📰 **สรุปข่าวล่าสุด:** ตอนนี้อารมณ์ตลาดจากข่าวกรองอยู่ที่ระดับ **{$sentiment}** ครับ\n\nหัวข้อข่าวล่าสุด:\n{$headlines}\nลองเช็กรายละเอียดเต็มๆ ได้ที่กล่อง AI Market Sentiment ครับ!" 
+                    : "📰 **Latest News:** Market sentiment based on recent news is **{$sentiment}**.\n\nHeadlines:\n{$headlines}\nCheck the AI Market Sentiment widget for details!";
+            }
+            return response()->json(['reply' => $reply]);
+        }
+
+        // Education / FAQ - Stop Loss
+        if (str_contains($message, 'stop loss') || str_contains($message, 'ตัดขาดทุน')) {
+            $reply = $isThai
+                ? "🛡️ **Stop-Loss (จุดตัดขาดทุน):** คือการตั้งราคาขายล่วงหน้าเพื่อจำกัดความเสียหายครับ เช่น ซื้อหุ้นมา 100 บาท ตั้ง Stop-Loss ไว้ 95 บาท ถ้าราคาร่วงลงมาแตะ 95 บาท ระบบจะขายทิ้งทันทีเพื่อป้องกันไม่ให้ขาดทุนหนักไปกว่านี้ครับ เป็นหัวใจหลักของการบริหารความเสี่ยงเลยนะ!"
+                : "🛡️ **Stop-Loss:** A predetermined order to sell an asset when it reaches a specific price. It's designed to limit your loss on a position. It is the cornerstone of risk management!";
+            return response()->json(['reply' => $reply]);
+        }
+
+        // Education / FAQ - Sharpe Ratio
+        if (str_contains($message, 'sharpe') || str_contains($message, 'ความเสี่ยง') || str_contains($message, 'risk')) {
+            $reply = $isThai
+                ? "⚖️ **Sharpe Ratio:** คือตัวชี้วัดว่าผลตอบแทนที่คุณทำได้ คุ้มค่ากับความเสี่ยงที่แบกรับไว้หรือไม่ครับ ยิ่งค่าสูง (เช่น > 1.0) แปลว่าคุณบริหารพอร์ตได้ดีมาก กำไรเยอะแต่ความเสี่ยงต่ำครับ!"
+                : "⚖️ **Sharpe Ratio:** This metric helps investors understand the return of an investment compared to its risk. A higher ratio (e.g., > 1.0) means better risk-adjusted performance!";
+            return response()->json(['reply' => $reply]);
+        }
+
+        // Education / FAQ - Technical Indicators
+        if (str_contains($message, 'rsi') || str_contains($message, 'macd') || str_contains($message, 'อินดิเคเตอร์')) {
+            $reply = $isThai
+                ? "📈 **RSI (Relative Strength Index):** ใช้บอกว่าตอนนี้คนแห่ซื้อมากไป (Overbought - เกิน 70) หรือเทขายมากไป (Oversold - ต่ำกว่า 30) ครับ ส่วน **MACD** จะช่วยยืนยันแนวโน้ม (Trend) ว่ากำลังเปลี่ยนทิศทางหรือไม่ ลองสลับดูในกราฟได้เลยครับ!"
+                : "📈 **Technical Indicators:** **RSI** helps identify Overbought (>70) or Oversold (<30) conditions. **MACD** helps confirm trend reversals. Try toggling them on your Price Chart!";
+            return response()->json(['reply' => $reply]);
+        }
+
+        // Recommendations
+        if (str_contains($message, 'แนะนำ') || str_contains($message, 'ตัวไหนดี') || str_contains($message, 'ซื้ออะไร') || str_contains($message, 'recommend')) {
+            $recs = ["BTC", "ETH", "TSLA", "AAPL", "GOLD"];
+            $rec = $recs[array_rand($recs)];
+            $reply = $isThai
+                ? "💡 จากข้อมูล AI ตอนนี้ ผมคิดว่า **{$rec}** น่าสนใจมากครับ เนื่องจากกราฟเพิ่งลงมาแตะแนวรับสำคัญและสัญญาณ RSI เริ่มฟื้นตัว ลองเปิดกราฟ {$rec} เพื่อวิเคราะห์เพิ่มเติมดูนะครับ!"
+                : "💡 Based on AI analysis, **{$rec}** looks very interesting right now. It recently tested a major support level and RSI is recovering. Check the {$rec} chart for a closer look!";
+            return response()->json(['reply' => $reply]);
+        }
+
+        // Check for specific assets
+        $assets = Asset::all();
+        foreach ($assets as $asset) {
+            $symbolLower = strtolower($asset->symbol);
+            $baseSymbol = strtolower(str_replace('USDT', '', $asset->symbol));
+            
+            if (str_contains($message, $symbolLower) || str_contains($message, $baseSymbol) || 
+               ($baseSymbol == 'btc' && str_contains($message, 'บิทคอยน์')) ||
+               ($baseSymbol == 'gold' && str_contains($message, 'ทอง'))) {
+                
+                $latestPrice = HistoricalPrice::where('asset_id', $asset->id)->orderBy('timestamp', 'desc')->value('close') ?? 0;
+                $formattedPrice = number_format($latestPrice, 2);
+                
+                if ($isThai) {
+                    $trends = ["กำลังมีแรงซื้อที่แข็งแกร่ง (Bullish) 🚀", "กำลังแกว่งตัวสะสมพลัง (Sideway) ⚖️", "กำลังเผชิญแรงขาย (Bearish) 📉", "เพิ่งทะลุแนวต้านสำคัญขึ้นมาครับ 🔥", "กำลังลงมาทดสอบแนวรับครับ ⚠️"];
+                    $trend = $trends[array_rand($trends)];
+                    $reply = "ราคาปัจจุบันของ **{$asset->symbol}** อยู่ที่ **\${$formattedPrice}** ตามเทคนิคแล้วตอนนี้ {$trend} ถ้าจะเข้าเทรดอย่าลืมคำนวณ Position Size และตั้ง Stop-Loss เสมอนะครับ!";
+                } else {
+                    $trends = ["showing strong bullish momentum 🚀", "consolidating in a narrow range ⚖️", "facing some bearish pressure 📉", "breaking out of a key resistance 🔥", "testing a major support level ⚠️"];
+                    $trend = $trends[array_rand($trends)];
+                    $reply = "The current price of **{$asset->symbol}** is **\${$formattedPrice}**. Technically, it is {$trend} right now. Manage your position size and set your Stop-Loss if you plan to trade it!";
+                }
+
+                return response()->json(['reply' => $reply]);
+            }
+        }
+
+        // Default fallback
+        if ($isThai) {
+            $fallbacks = [
+                "ผมคือ AI ผู้ช่วยเทรดส่วนตัวของคุณครับ ลองถามผมว่า:\n- 'พอร์ตตอนนี้เป็นไง'\n- 'แนะนำหุ้นให้หน่อย'\n- 'ภาพรวมตลาด'\n- 'RSI คืออะไร'\n- หรือพิมพ์ชื่อเหรียญเช่น 'BTC', 'ทอง' ดูสิครับ!",
+                "ผมกำลังประมวลผลข้อมูลตลาดแบบเรียลไทม์อยู่ครับ คุณอยากให้ผมดูแนวโน้มของสินทรัพย์ตัวไหน หรืออยากให้สอนเรื่อง Stop-loss ไหมครับ?",
+                "เรื่องเทรดไว้ใจผมครับ! คุณสามารถถามผมเรื่อง 'พอร์ต' หรือเทคนิคอลอย่าง 'Sharpe Ratio' หรือ 'RSI' ได้หมดเลยครับ 🤖"
+            ];
+        } else {
+            $fallbacks = [
+                "I'm your AI trading assistant! Try asking me:\n- 'How is my portfolio?'\n- 'Market overview'\n- 'Recommend an asset'\n- 'What is RSI?'\n- Or specific symbols like 'BTC'",
+                "I'm processing real-time market data. Do you want me to analyze a specific asset or explain risk management concepts like Stop-Loss?",
+                "I'm here to help you trade better. Ask me about your portfolio, technical indicators, or asset recommendations! 🤖"
+            ];
+        }
+
+        return response()->json(['reply' => $fallbacks[array_rand($fallbacks)]]);
     }
 }

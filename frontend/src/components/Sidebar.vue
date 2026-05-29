@@ -3,7 +3,7 @@ import { store } from '../store';
 </script>
 
 <template>
-  <aside class="sidebar">
+  <aside class="sidebar" :class="{ 'is-open': store.sidebarOpen }">
     <div class="logo">
       <svg class="logo-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"></path></svg>
       <h1>InvestPro</h1>
@@ -28,6 +28,7 @@ import { store } from '../store';
   </aside>
 </template>
 
+<style scoped>
 .sidebar {
   width: 16rem;
   background: var(--glass-bg);
@@ -36,8 +37,23 @@ import { store } from '../store';
   display: flex;
   flex-direction: column;
   box-shadow: 5px 0 25px -5px rgba(0, 0, 0, 0.5);
-  z-index: 20;
+  z-index: 50;
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
+
+@media (max-width: 768px) {
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    height: 100vh;
+    transform: translateX(-100%);
+  }
+  .sidebar.is-open {
+    transform: translateX(0);
+  }
+}
+
 .logo {
   height: 5rem;
   display: flex;

@@ -63,7 +63,7 @@ onMounted(() => {
 
     <div v-else class="content-grid">
       <!-- Volatility Table -->
-      <div class="card">
+      <div class="card overflow-x-auto">
         <h3>Asset Volatility (Annualized)</h3>
         <p class="subtitle">Higher percentage indicates higher price fluctuation risk.</p>
         
@@ -176,6 +176,9 @@ onMounted(() => {
   padding: 1.5rem;
   box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
 }
+.overflow-x-auto {
+  overflow-x: auto;
+}
 .card h3 {
   color: #f8fafc;
   margin: 0 0 0.25rem 0;
@@ -229,6 +232,16 @@ onMounted(() => {
 .icon.eth {
   background-color: rgba(99, 102, 241, 0.15);
   color: #818cf8;
+}
+.asset-names {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+.asset-names .name {
+  font-size: 0.75rem;
+  color: #94a3b8;
+  font-weight: 500;
 }
 .badge {
   background-color: #1e293b;

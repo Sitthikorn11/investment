@@ -40,6 +40,8 @@ Route::middleware('auth:sanctum')->prefix('v1/user')->group(function () {
     Route::post('/paper-trading/trade', [PaperTradingController::class, 'executeTrade']);
     Route::post('/paper-trading/close/{id}', [PaperTradingController::class, 'closePosition']);
     Route::post('/paper-trading/reset', [PaperTradingController::class, 'resetAccount']);
+    Route::post('/paper-trading/chat', [AnalyticsController::class, 'chatAssistant']);
     Route::get('/paper-trading/metrics', [AnalyticsController::class, 'portfolioMetrics']);
     Route::get('/paper-trading/rebalance-recommendation', [AnalyticsController::class, 'rebalanceRecommendation']);
+    Route::post('/paper-trading/auto-pilot/execute', [PaperTradingController::class, 'executeAutoPilot']);
 });

@@ -1,5 +1,6 @@
 <script setup>
 import { ref, onMounted } from 'vue';
+import { Menu } from 'lucide-vue-next';
 import { store } from '../store';
 import api from '../services/api';
 
@@ -42,6 +43,9 @@ const handleLogout = async () => {
 <template>
   <header class="topbar">
     <div class="left-section">
+      <button class="mobile-menu-btn" @click="store.toggleSidebar(true)">
+        <Menu class="menu-icon" />
+      </button>
       <div class="search-box">
         <svg class="search-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
         <input type="text" placeholder="Search markets..." class="search-input" />
@@ -102,12 +106,35 @@ const handleLogout = async () => {
   align-items: center;
   gap: 1.5rem;
 }
+.mobile-menu-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: #f8fafc;
+  cursor: pointer;
+  padding: 0.5rem;
+}
+.menu-icon {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+@media (min-width: 768px) {
+  .mobile-menu-btn { display: none; }
+}
 .search-box {
   position: relative;
   display: none;
 }
 @media (min-width: 768px) {
   .search-box { display: block; }
+}
+@media (max-width: 640px) {
+  .topbar { padding: 0 1rem; }
+  .left-section, .right-section { gap: 0.5rem; }
+  .asset-select { padding: 0.5rem 2rem 0.5rem 0.75rem; font-size: 0.8rem; }
+  .login-btn { padding: 0.5rem 1rem; font-size: 0.8rem; }
 }
 .search-icon {
   width: 1.25rem;

@@ -385,4 +385,120 @@ class PaperTradingController extends Controller
             'generated_at' => now()->toIso8601String()
         ]);
     }
+
+    public function executeAutoPilot(Request $request)
+    {
+        $user = $request->user();
+        $symbol = $request->input('symbol', 'BTCUSDT');
+        
+        $asset = Asset::where('symbol', $symbol)->first();
+        if (!$asset) {
+            return response()->json(['success' => false, 'error' => 'Asset not found']);
+        }
+
+        // Get Latest Price
+        $currentPrice = $this->getCurrentPrice($asset->id);
+        if (!$currentPrice) {
+            return response()->json(['success' => false, 'error' => 'Could not fetch current price']);
+        }
+
+        // Get MA50
+        $sql = "
+            SELECT AVG(close) as ma_50
+            FROM (
+                SELECT close FROM historical_prices 
+                WHERE asset_id = ? 
+                ORDER BY timestamp DESC 
+                LIMIT 50
+            ) sub
+        ";
+        $maResult = DB::selectOne($sql, [$asset->id]);
+        $ma50 = $maResult->ma_50 ?? $currentPrice;
+
+        // Get Sentiment
+        $news = \App\Models\NewsArticle::orderBy('published_at', 'desc')->limit(20)->get();
+        $avgScore = $news->isEmpty() ? 0 : $news->avg('sentiment_score');
+        $gaugeScore = round(($avgScore + 1) * 50);
+
+        // Simple Decision Logic
+        $action = 'hold';
+        $reason = "Market conditions are neutral (Price: $currentPrice, MA50: " . round($ma50, 2) . ", Sentiment: $gaugeScore). Holding.";
+
+        if ($currentPrice > $ma50 && $gaugeScore >= 55) {
+            $action = 'buy';
+            $reason = "Price is above MA50 and sentiment is positive ($gaugeScore/100). Executing LONG.";
+        } elseif ($currentPrice < $ma50 && $gaugeScore <= 45) {
+            $action = 'sell';
+            $reason = "Price is below MA50 and sentiment is negative ($gaugeScore/100). Executing SHORT.";
+        }
+
+        if ($action === 'hold') {
+            return response()->json([
+                'success' => true,
+                'action' => 'hold',
+                'reason' => $reason
+            ]);
+        }
+
+        // Check if we already have an open position for this asset to prevent spamming
+        $existingPos = PaperPosition::where('user_id', $user->id)->where('asset_id', $asset->id)->first();
+        if ($existingPos) {
+            return response()->json([
+                'success' => true,
+                'action' => 'hold',
+                'reason' => "Conditions met for $action, but you already have an open position for $symbol. Holding."
+            ]);
+        }
+
+        // Execute Trade (Margin = 500 USDT)
+        $amountUsdt = 500;
+        
+        $wallet = PaperWallet::firstOrCreate(
+            ['user_id' => $user->id],
+            ['balance_usdt' => 10000]
+        );
+
+        if ($wallet->balance_usdt < $amountUsdt) {
+            return response()->json([
+                'success' => false,
+                'action' => 'error',
+                'reason' => "Insufficient balance to execute auto-pilot trade."
+            ]);
+        }
+
+        $wallet->balance_usdt -= $amountUsdt;
+        $wallet->save();
+
+        $amountToken = $amountUsdt / $currentPrice;
+
+        // Set SL/TP (2% Risk, 5% Reward)
+        $sl = $action === 'buy' ? $currentPrice * 0.98 : $currentPrice * 1.02;
+        $tp = $action === 'buy' ? $currentPrice * 1.05 : $currentPrice * 0.95;
+
+        $pos = PaperPosition::create([
+            'user_id' => $user->id,
+            'asset_id' => $asset->id,
+            'type' => $action === 'buy' ? 'long' : 'short',
+            'amount' => $amountToken,
+            'avg_buy_price' => $currentPrice,
+            'investment_usdt' => $amountUsdt,
+            'stop_loss' => $sl,
+            'take_profit' => $tp,
+        ]);
+
+        PaperTrade::create([
+            'user_id' => $user->id,
+            'asset_id' => $asset->id,
+            'type' => $action === 'buy' ? 'long' : 'short',
+            'amount' => $amountToken,
+            'price' => $currentPrice,
+            'status' => 'opened',
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'action' => $action,
+            'reason' => $reason
+        ]);
+    }
 }

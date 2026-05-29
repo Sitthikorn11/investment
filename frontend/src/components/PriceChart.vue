@@ -1,9 +1,8 @@
 <script setup>
 import { ref, onMounted, onUnmounted, watch } from 'vue';
-import VueApexCharts from 'vue3-apexcharts';
+import { createChart, CandlestickSeries, LineSeries } from 'lightweight-charts';
 import api from '../services/api';
 import { store } from '../store';
-
 import { computed } from 'vue';
 
 const limit = computed({
@@ -15,11 +14,13 @@ const showMA = computed({
   get: () => store.preferences.showMA,
   set: (val) => store.setShowMA(val)
 });
+const showBB = computed({
+  get: () => store.preferences.showBB,
+  set: (val) => store.setShowBB(val)
+});
 const loading = ref(true);
 const errorMsg = ref('');
 const showAiSR = ref(false);
-
-let ws = null;
 
 const assetDetails = {
   'BTCUSDT': { name: 'Bitcoin', icon: '₿', class: 'btc-icon' },
@@ -45,254 +46,178 @@ const formatSymbol = (sym) => {
   return sym;
 };
 
-const chartRef = ref(null);
+const chartContainer = ref(null);
+let chart = null;
+let candleSeries = null;
+let ma20Series = null;
+let ma50Series = null;
+let bbUpperSeries = null;
+let bbLowerSeries = null;
+let resizeObserver = null;
+let lastCandle = null;
+let supportLine = null;
+let resistanceLine = null;
 
-const zoomedMin = ref(null);
-const zoomedMax = ref(null);
-const series = ref([]);
+const initChart = () => {
+  if (chart) return;
+  
+  chart = createChart(chartContainer.value, {
+    layout: {
+      background: { type: 'solid', color: 'transparent' },
+      textColor: '#94a3b8',
+      fontFamily: 'Inter, sans-serif'
+    },
+    grid: {
+      vertLines: { color: 'rgba(30, 41, 59, 0.5)' },
+      horzLines: { color: 'rgba(30, 41, 59, 0.5)' },
+    },
+    crosshair: {
+      mode: 0,
+      vertLine: { color: '#64748b', labelBackgroundColor: '#1e293b' },
+      horzLine: { color: '#64748b', labelBackgroundColor: '#1e293b' }
+    },
+    timeScale: {
+      borderColor: 'rgba(30, 41, 59, 1)',
+      timeVisible: true,
+      secondsVisible: false,
+    },
+    rightPriceScale: {
+      borderColor: 'rgba(30, 41, 59, 1)',
+      autoScale: true,
+    },
+  });
 
-const chartOptions = ref({
-  chart: {
-    type: 'candlestick',
-    height: '100%',
-    background: 'transparent',
-    events: {
-      zoomed: function(chartContext, { xaxis }) {
-        zoomedMin.value = xaxis.min;
-        zoomedMax.value = xaxis.max;
-      },
-      scrolled: function(chartContext, { xaxis }) {
-        zoomedMin.value = xaxis.min;
-        zoomedMax.value = xaxis.max;
-      }
-    },
-    toolbar: { 
-      show: true,
-      autoSelected: 'zoom',
-      tools: {
-        download: false,
-        pan: true,
-        zoom: true,
-        zoomin: true,
-        zoomout: true,
-        reset: true
-      }
-    },
-    zoom: {
-      enabled: true,
-      type: 'x',
-      autoScaleYaxis: true
-    },
-    animations: { 
-      enabled: false 
-    }
-  },
-  theme: { mode: 'dark' },
-  xaxis: {
-    type: 'datetime',
-    labels: { style: { colors: '#94a3b8', fontFamily: 'Inter' } },
-    axisBorder: { show: false },
-    axisTicks: { show: false },
-    tooltip: { enabled: false }
-  },
-  yaxis: {
-    tooltip: { enabled: true },
-    labels: {
-      style: { colors: '#94a3b8', fontFamily: 'Inter' },
-      formatter: (value) => value ? value.toFixed(2) : ''
-    }
-  },
-  grid: {
-    borderColor: '#1e293b',
-    strokeDashArray: 4,
-    padding: { left: 10, right: 10 }
-  },
-  plotOptions: {
-    candlestick: {
-      colors: {
-        upward: '#10b981', /* emerald-500 */
-        downward: '#ef4444' /* red-500 */
-      },
-      wick: { useFillColor: true }
-    }
-  },
-  stroke: {
-    width: [1, 2, 2, 1, 1], // Candlestick, MA1, MA2, BB_Upper, BB_Lower
-    curve: 'smooth',
-    dashArray: [0, 0, 0, 4, 4] // Dashed lines for BB
-  },
-  tooltip: {
-    theme: 'dark',
-    style: { fontSize: '14px', fontFamily: 'Inter' },
-    x: { format: 'dd MMM yyyy' }
-  }
-});
+  candleSeries = chart.addSeries(CandlestickSeries, {
+    upColor: '#10b981',
+    downColor: '#ef4444',
+    borderVisible: false,
+    wickUpColor: '#10b981',
+    wickDownColor: '#ef4444',
+  });
 
-watch(() => store.livePrice, (newPrice) => {
-  // Update the last candle on the chart for real-time visual
-  if (newPrice && series.value.length > 0 && series.value[0].data.length > 0) {
-    const newSeries = [...series.value];
-    const newData = [...newSeries[0].data];
-    const lastCandle = newData[newData.length - 1];
-    
-    const newY = [...lastCandle.y];
-    newY[3] = newPrice; // Update close
-    if (newPrice > newY[1]) newY[1] = newPrice; // Update high
-    if (newPrice < newY[2]) newY[2] = newPrice; // Update low
-    
-    newData[newData.length - 1] = { ...lastCandle, y: newY };
-    newSeries[0] = { ...newSeries[0], data: newData };
-    
-    // Update Vue state directly so the component reacts naturally
-    series.value = newSeries;
-    
-    // To preserve zoom, apply the current zoom bounds to chartOptions
-    if (zoomedMin.value && zoomedMax.value) {
-      chartOptions.value = {
-        ...chartOptions.value,
-        xaxis: {
-          ...chartOptions.value.xaxis,
-          min: zoomedMin.value,
-          max: zoomedMax.value
-        }
-      };
-    }
-  }
-});
+  resizeObserver = new ResizeObserver(entries => {
+    if (entries.length === 0 || entries[0].target !== chartContainer.value) { return; }
+    const newRect = entries[0].contentRect;
+    chart.applyOptions({ height: newRect.height, width: newRect.width });
+  });
+
+  resizeObserver.observe(chartContainer.value);
+};
 
 const fetchChartData = async () => {
   loading.value = true;
   errorMsg.value = '';
   try {
+    if (!chart) initChart();
+
     const response = await api.get('/analytics/indicators', {
-      params: {
-        symbol: store.selectedSymbol,
-        limit: limit.value
-      }
+      params: { symbol: store.selectedSymbol, limit: 500 }
     });
 
     const data = response.data;
-    
-    // Candlestick series
-    const candleData = data.map(item => ({
-      x: new Date(item.timestamp).getTime(),
-      y: [item.open, item.high, item.low, item.close]
+    if (!data || data.length === 0) throw new Error('No data');
+
+    // Format for Lightweight Charts (Time in seconds)
+    const formattedData = data.map(item => ({
+      time: Math.floor(new Date(item.timestamp).getTime() / 1000),
+      open: parseFloat(item.open),
+      high: parseFloat(item.high),
+      low: parseFloat(item.low),
+      close: parseFloat(item.close)
     }));
+
+    // Ensure unique times and sorted
+    const uniqueData = Array.from(new Map(formattedData.map(item => [item.time, item])).values())
+      .sort((a, b) => a.time - b.time);
+
+    candleSeries.setData(uniqueData);
+    lastCandle = uniqueData[uniqueData.length - 1];
+
+    if (store.livePrice === 0) {
+      store.updateLivePrice(lastCandle.close, 0);
+    }
+
+    // Moving Averages
+    if (ma20Series) chart.removeSeries(ma20Series);
+    if (ma50Series) chart.removeSeries(ma50Series);
     
-    const newSeries = [
-      { name: 'Candles', type: 'candlestick', data: candleData }
-    ];
-
-    // Fallback for live price if websocket hasn't ticked yet
-    if (candleData.length > 0 && store.livePrice === 0) {
-      const lastCandle = candleData[candleData.length - 1];
-      store.updateLivePrice(parseFloat(lastCandle.y[3]), 0);
-    }
-
     if (showMA.value) {
-      // MA20 series
-      const ma1Data = data.map(item => ({
-        x: new Date(item.timestamp).getTime(),
-        y: item.ma_1 ? parseFloat(item.ma_1).toFixed(2) : null
-      }));
-      
-      // MA50 series
-      const ma2Data = data.map(item => ({
-        x: new Date(item.timestamp).getTime(),
-        y: item.ma_2 ? parseFloat(item.ma_2).toFixed(2) : null
-      }));
-      
-      newSeries.push({ name: 'MA (20)', type: 'line', data: ma1Data, color: '#f59e0b' });
-      newSeries.push({ name: 'MA (50)', type: 'line', data: ma2Data, color: '#8b5cf6' });
+      ma20Series = chart.addSeries(LineSeries, { color: '#f59e0b', lineWidth: 2, crosshairMarkerVisible: false });
+      const ma20Data = data.map(item => ({
+        time: Math.floor(new Date(item.timestamp).getTime() / 1000),
+        value: item.ma_1 ? parseFloat(item.ma_1) : null
+      })).filter(d => d.value !== null)
+        .sort((a, b) => a.time - b.time);
+      // Ensure uniqueness
+      const uniqueMa20 = Array.from(new Map(ma20Data.map(item => [item.time, item])).values());
+      ma20Series.setData(uniqueMa20);
 
-      // Bollinger Bands
-      if (data[0] && 'bb_upper' in data[0]) {
-        const bbUpperData = data.map(item => ({
-          x: new Date(item.timestamp).getTime(),
-          y: item.bb_upper ? parseFloat(item.bb_upper).toFixed(2) : null
-        }));
-        const bbLowerData = data.map(item => ({
-          x: new Date(item.timestamp).getTime(),
-          y: item.bb_lower ? parseFloat(item.bb_lower).toFixed(2) : null
-        }));
-        newSeries.push({ name: 'BB Upper', type: 'line', data: bbUpperData, color: '#38bdf8' });
-        newSeries.push({ name: 'BB Lower', type: 'line', data: bbLowerData, color: '#38bdf8' });
-      }
-
-      // Calculate MA Crossovers for Buy/Sell Signals
-      let annotations = [];
-      for (let i = 1; i < data.length; i++) {
-        const prev = data[i - 1];
-        const curr = data[i];
-        if (prev.ma_1 && prev.ma_2 && curr.ma_1 && curr.ma_2) {
-          const p1 = parseFloat(prev.ma_1);
-          const p2 = parseFloat(prev.ma_2);
-          const c1 = parseFloat(curr.ma_1);
-          const c2 = parseFloat(curr.ma_2);
-          
-          if (p1 <= p2 && c1 > c2) {
-            annotations.push({
-              x: new Date(curr.timestamp).getTime(),
-              y: parseFloat(curr.low) * 0.99,
-              marker: { size: 0 },
-              label: {
-                borderColor: '#10b981',
-                style: { color: '#fff', background: '#10b981', fontSize: '10px', fontWeight: 600, padding: { left: 4, right: 4, top: 2, bottom: 2 } },
-                text: 'BUY ▲'
-              }
-            });
-          } else if (p1 >= p2 && c1 < c2) {
-            annotations.push({
-              x: new Date(curr.timestamp).getTime(),
-              y: parseFloat(curr.high) * 1.01,
-              marker: { size: 0 },
-              label: {
-                borderColor: '#ef4444',
-                style: { color: '#fff', background: '#ef4444', fontSize: '10px', fontWeight: 600, padding: { left: 4, right: 4, top: 2, bottom: 2 } },
-                text: 'SELL ▼'
-              }
-            });
-          }
-        }
-      }
-      chartOptions.value = { ...chartOptions.value, annotations: { points: annotations } };
-
-      // Clear annotations if MA is off
-      chartOptions.value = { ...chartOptions.value, annotations: { ...chartOptions.value.annotations, points: [] } };
+      ma50Series = chart.addSeries(LineSeries, { color: '#8b5cf6', lineWidth: 2, crosshairMarkerVisible: false });
+      const ma50Data = data.map(item => ({
+        time: Math.floor(new Date(item.timestamp).getTime() / 1000),
+        value: item.ma_2 ? parseFloat(item.ma_2) : null
+      })).filter(d => d.value !== null)
+        .sort((a, b) => a.time - b.time);
+      const uniqueMa50 = Array.from(new Map(ma50Data.map(item => [item.time, item])).values());
+      ma50Series.setData(uniqueMa50);
     }
 
-    let yaxisAnnotations = [];
+    // Bollinger Bands
+    if (bbUpperSeries) chart.removeSeries(bbUpperSeries);
+    if (bbLowerSeries) chart.removeSeries(bbLowerSeries);
+
+    if (showBB.value) {
+      bbUpperSeries = chart.addSeries(LineSeries, { color: 'rgba(59, 130, 246, 0.6)', lineWidth: 1, lineStyle: 2, crosshairMarkerVisible: false });
+      const bbUpperData = data.map(item => ({
+        time: Math.floor(new Date(item.timestamp).getTime() / 1000),
+        value: item.bb_upper ? parseFloat(item.bb_upper) : null
+      })).filter(d => d.value !== null)
+        .sort((a, b) => a.time - b.time);
+      const uniqueBbUpper = Array.from(new Map(bbUpperData.map(item => [item.time, item])).values());
+      bbUpperSeries.setData(uniqueBbUpper);
+
+      bbLowerSeries = chart.addSeries(LineSeries, { color: 'rgba(59, 130, 246, 0.6)', lineWidth: 1, lineStyle: 2, crosshairMarkerVisible: false });
+      const bbLowerData = data.map(item => ({
+        time: Math.floor(new Date(item.timestamp).getTime() / 1000),
+        value: item.bb_lower ? parseFloat(item.bb_lower) : null
+      })).filter(d => d.value !== null)
+        .sort((a, b) => a.time - b.time);
+      const uniqueBbLower = Array.from(new Map(bbLowerData.map(item => [item.time, item])).values());
+      bbLowerSeries.setData(uniqueBbLower);
+    }
+
+    // AI Support/Resistance Lines
+    if (supportLine) { candleSeries.removePriceLine(supportLine); supportLine = null; }
+    if (resistanceLine) { candleSeries.removePriceLine(resistanceLine); resistanceLine = null; }
+
     if (showAiSR.value) {
       try {
         const aiRes = await api.get('/analytics/ai-levels', { params: { symbol: store.selectedSymbol } });
         if (aiRes.data && aiRes.data.support) {
-          yaxisAnnotations.push({
-            y: aiRes.data.support,
-            borderColor: '#10b981',
-            strokeDashArray: 2,
-            label: { borderColor: '#10b981', style: { color: '#fff', background: '#10b981', fontSize: '10px', fontWeight: 600, padding: { left: 4, right: 4, top: 2, bottom: 2 } }, text: 'AI Support' }
+          supportLine = candleSeries.createPriceLine({
+            price: aiRes.data.support,
+            color: '#10b981',
+            lineWidth: 2,
+            lineStyle: 2, // Dashed
+            axisLabelVisible: true,
+            title: 'Support',
           });
-          yaxisAnnotations.push({
-            y: aiRes.data.resistance,
-            borderColor: '#ef4444',
-            strokeDashArray: 2,
-            label: { borderColor: '#ef4444', style: { color: '#fff', background: '#ef4444', fontSize: '10px', fontWeight: 600, padding: { left: 4, right: 4, top: 2, bottom: 2 } }, text: 'AI Resistance' }
+          resistanceLine = candleSeries.createPriceLine({
+            price: aiRes.data.resistance,
+            color: '#ef4444',
+            lineWidth: 2,
+            lineStyle: 2, // Dashed
+            axisLabelVisible: true,
+            title: 'Resistance',
           });
         }
       } catch (e) {
         console.error('Error fetching AI S/R:', e);
       }
     }
-    
-    chartOptions.value = { 
-      ...chartOptions.value, 
-      annotations: { 
-        ...chartOptions.value.annotations, 
-        yaxis: yaxisAnnotations 
-      } 
-    };
 
-    series.value = newSeries;
+    zoomChart();
+
   } catch (error) {
     console.error('Error fetching chart data:', error);
     errorMsg.value = 'Failed to load chart data. Please try again.';
@@ -301,11 +226,61 @@ const fetchChartData = async () => {
   }
 };
 
+const zoomChart = () => {
+  if (!chart || !candleSeries) return;
+  const data = candleSeries.data();
+  if (!data || data.length === 0) return;
+  
+  const totalPoints = data.length;
+  // If limit is 30, we want the last 30 points.
+  // Logical index starts at 0 for the oldest point.
+  const fromIndex = Math.max(0, totalPoints - limit.value);
+  const toIndex = totalPoints - 1;
+  
+  chart.timeScale().setVisibleLogicalRange({
+    from: fromIndex,
+    to: toIndex
+  });
+};
+
+watch(() => store.livePrice, (newPrice) => {
+  if (newPrice && candleSeries && lastCandle) {
+    // Determine new high/low
+    const currentHigh = Math.max(lastCandle.high, newPrice);
+    const currentLow = Math.min(lastCandle.low, newPrice);
+    
+    const updatedCandle = {
+      time: lastCandle.time,
+      open: lastCandle.open,
+      high: currentHigh,
+      low: currentLow,
+      close: newPrice
+    };
+    
+    // Smoothly update the last candle
+    candleSeries.update(updatedCandle);
+    // Keep reference
+    lastCandle = updatedCandle;
+  }
+});
+
 onMounted(() => {
   fetchChartData();
 });
 
-watch([limit, showMA, showAiSR, () => store.selectedSymbol], ([newLimit, newShowMA, newAiSR, newSymbol], [oldLimit, oldShowMA, oldAiSR, oldSymbol]) => {
+onUnmounted(() => {
+  if (resizeObserver) resizeObserver.disconnect();
+  if (chart) {
+    chart.remove();
+    chart = null;
+  }
+});
+
+watch([limit], () => {
+  zoomChart();
+});
+
+watch([showMA, showBB, showAiSR, () => store.selectedSymbol], ([newShowMA, newShowBB, newAiSR, newSymbol], [oldShowMA, oldShowBB, oldAiSR, oldSymbol]) => {
   if (newSymbol !== oldSymbol) {
     store.livePrice = 0;
     store.priceChangePercent = 0;
@@ -345,7 +320,13 @@ watch([limit, showMA, showAiSR, () => store.selectedSymbol], ([newLimit, newShow
         <label class="toggle-switch">
           <input type="checkbox" v-model="showMA" />
           <span class="slider"></span>
-          <span class="toggle-label">Ind.</span>
+          <span class="toggle-label">MA</span>
+        </label>
+        
+        <label class="toggle-switch">
+          <input type="checkbox" v-model="showBB" />
+          <span class="slider"></span>
+          <span class="toggle-label">BB</span>
         </label>
 
         <div class="divider"></div>
@@ -362,18 +343,11 @@ watch([limit, showMA, showAiSR, () => store.selectedSymbol], ([newLimit, newShow
       {{ errorMsg }}
     </div>
 
-    <div class="chart-container">
+    <div class="chart-container-wrapper">
       <div v-if="loading" class="loader-overlay">
         <div class="spinner"></div>
       </div>
-      <VueApexCharts
-        v-if="series.length > 0"
-        ref="chartRef"
-        type="candlestick"
-        height="100%"
-        :options="chartOptions"
-        :series="series"
-      />
+      <div ref="chartContainer" class="lw-chart-container"></div>
     </div>
   </div>
 </template>
@@ -599,11 +573,19 @@ input:checked + .slider:before {
   margin-bottom: 1rem;
 }
 
-.chart-container {
+.chart-container-wrapper {
   flex: 1;
-  min-height: 400px;
   width: 100%;
   position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.lw-chart-container {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 400px;
 }
 
 .loader-overlay {

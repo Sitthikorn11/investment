@@ -3,6 +3,7 @@ import { computed, ref, onMounted } from 'vue';
 import { store } from '../store';
 import api from '../services/api';
 import AiBriefWidget from './AiBriefWidget.vue';
+import AiAutoPilot from './AiAutoPilot.vue';
 
 const metrics = ref(null);
 const rebalance = ref(null);
@@ -78,7 +79,9 @@ const closePosition = async (id) => {
   if (confirm("Are you sure you want to close this position?")) {
     const res = await store.closePosition(id);
     if (!res.success) {
-      alert("Error: " + res.error);
+      store.addNotification('error', "Error closing position: " + res.error);
+    } else {
+      store.addNotification('success', "Position closed successfully!");
     }
   }
 };
@@ -87,6 +90,7 @@ const handleReset = async () => {
   if (confirm("Are you sure you want to reset your Paper Trading account back to $10,000? All positions and history will be lost.")) {
     await store.resetPaperAccount();
     await loadAnalytics();
+    store.addNotification('success', "Account has been reset to $10,000.");
   }
 };
 
@@ -113,6 +117,7 @@ const formatSymbol = (sym) => {
       </div>
 
       <AiBriefWidget class="mb-6" />
+      <AiAutoPilot class="mb-6" />
 
       <div v-if="metrics" class="summary-cards">
         <div class="card glass-card">
@@ -173,7 +178,7 @@ const formatSymbol = (sym) => {
       </div>
 
       <div class="main-grid">
-        <div class="positions-section glass-card">
+        <div class="positions-section glass-card overflow-x-auto">
           <h3>Open Positions</h3>
           <div v-if="portfolio.positions.length === 0" class="empty-state">No open positions.</div>
           <table v-else class="data-table">
@@ -218,7 +223,7 @@ const formatSymbol = (sym) => {
         </div>
       </div>
       
-      <div class="history-section glass-card">
+      <div class="history-section glass-card overflow-x-auto">
         <h3>Recent Trades</h3>
         <div v-if="portfolio.recent_trades.length === 0" class="empty-state">No recent trades.</div>
         <table v-else class="data-table">
@@ -335,6 +340,9 @@ const formatSymbol = (sym) => {
 .glass-card:hover {
   border-color: rgba(255, 255, 255, 0.15);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 20px 25px -5px rgba(0, 0, 0, 0.6);
+}
+.overflow-x-auto {
+  overflow-x: auto;
 }
 
 .card .label {

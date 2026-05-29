@@ -143,7 +143,10 @@ onMounted(() => {
         <div v-for="news in sentimentData.news.slice(0, 5)" :key="news.id" class="news-item">
           <a :href="news.url" target="_blank" class="news-title">{{ news.title }}</a>
           <div class="news-meta">
-            <span class="time">{{ new Date(news.published_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) }}</span>
+            <div class="meta-left">
+              <span class="source-badge" :class="news.source === 'Cointelegraph' ? 'crypto' : 'stock'">{{ news.source || 'News' }}</span>
+              <span class="time">{{ new Date(news.published_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) }}</span>
+            </div>
             <span class="badge" :class="getLabelClass(news.sentiment_label)">
               {{ news.sentiment_label.toUpperCase() }} ({{ news.sentiment_score > 0 ? '+' : '' }}{{ news.sentiment_score }})
             </span>
@@ -296,6 +299,30 @@ onMounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+
+.meta-left {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.source-badge {
+  font-size: 0.6rem;
+  font-weight: 600;
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.25rem;
+  letter-spacing: 0.5px;
+}
+
+.source-badge.crypto {
+  background: rgba(245, 158, 11, 0.2);
+  color: #f59e0b;
+}
+
+.source-badge.stock {
+  background: rgba(59, 130, 246, 0.2);
+  color: #3b82f6;
 }
 
 .time {
