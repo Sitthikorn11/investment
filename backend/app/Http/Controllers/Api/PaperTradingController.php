@@ -27,25 +27,28 @@ class PaperTradingController extends Controller
         // Fallback: fetch from API directly if no historical data is available yet
         $asset = Asset::find($assetId);
         if ($asset) {
-            try {
-                if ($asset->type === 'crypto' || str_ends_with($asset->symbol, 'USDT')) {
-                    $response = Http::withoutVerifying()->timeout(3)->get("https://api.binance.com/api/v3/ticker/price?symbol={$asset->symbol}");
-                    if ($response->successful()) {
-                        return $response->json('price');
-                    }
-                } else {
-                    $response = Http::withoutVerifying()->timeout(3)->get("https://query1.finance.yahoo.com/v8/finance/chart/{$asset->symbol}?interval=1m&range=1d");
-                    if ($response->successful()) {
-                        $data = $response->json();
-                        $result = $data['chart']['result'][0] ?? null;
-                        if ($result && isset($result['meta']['regularMarketPrice'])) {
-                            return $result['meta']['regularMarketPrice'];
+            return \Illuminate\Support\Facades\Cache::remember('live_price_' . $asset->symbol, 30, function () use ($asset) {
+                try {
+                    if ($asset->type === 'crypto' || str_ends_with($asset->symbol, 'USDT')) {
+                        $response = Http::withoutVerifying()->timeout(3)->get("https://api.binance.com/api/v3/ticker/price?symbol={$asset->symbol}");
+                        if ($response->successful()) {
+                            return $response->json('price');
+                        }
+                    } else {
+                        $response = Http::withoutVerifying()->timeout(3)->get("https://query1.finance.yahoo.com/v8/finance/chart/{$asset->symbol}?interval=1m&range=1d");
+                        if ($response->successful()) {
+                            $data = $response->json();
+                            $result = $data['chart']['result'][0] ?? null;
+                            if ($result && isset($result['meta']['regularMarketPrice'])) {
+                                return $result['meta']['regularMarketPrice'];
+                            }
                         }
                     }
+                } catch (\Exception $e) {
+                    \Log::error("API fallback failed for {$asset->symbol}: " . $e->getMessage());
                 }
-            } catch (\Exception $e) {
-                \Log::error("API fallback failed for {$asset->symbol}: " . $e->getMessage());
-            }
+                return null;
+            });
         }
             
         return null;
@@ -145,27 +148,32 @@ class PaperTradingController extends Controller
 
     private function getLivePriceForTrade($asset)
     {
-        try {
-            if ($asset->type === 'crypto' || str_ends_with($asset->symbol, 'USDT')) {
-                // Binance API
-                $response = Http::withoutVerifying()->timeout(5)->get("https://api.binance.com/api/v3/ticker/price?symbol={$asset->symbol}");
-                if ($response->successful()) {
-                    return $response->json('price');
-                }
-            } else {
-                // Yahoo Finance API
-                $response = Http::withoutVerifying()->timeout(5)->get("https://query1.finance.yahoo.com/v8/finance/chart/{$asset->symbol}?interval=1m&range=1d");
-                if ($response->successful()) {
-                    $data = $response->json();
-                    $result = $data['chart']['result'][0] ?? null;
-                    if ($result && isset($result['meta']['regularMarketPrice'])) {
-                        return $result['meta']['regularMarketPrice'];
+        $apiPrice = \Illuminate\Support\Facades\Cache::remember('live_price_' . $asset->symbol, 30, function () use ($asset) {
+            try {
+                if ($asset->type === 'crypto' || str_ends_with($asset->symbol, 'USDT')) {
+                    // Binance API
+                    $response = Http::withoutVerifying()->timeout(5)->get("https://api.binance.com/api/v3/ticker/price?symbol={$asset->symbol}");
+                    if ($response->successful()) {
+                        return $response->json('price');
+                    }
+                } else {
+                    // Yahoo Finance API
+                    $response = Http::withoutVerifying()->timeout(5)->get("https://query1.finance.yahoo.com/v8/finance/chart/{$asset->symbol}?interval=1m&range=1d");
+                    if ($response->successful()) {
+                        $data = $response->json();
+                        $result = $data['chart']['result'][0] ?? null;
+                        if ($result && isset($result['meta']['regularMarketPrice'])) {
+                            return $result['meta']['regularMarketPrice'];
+                        }
                     }
                 }
+            } catch (\Exception $e) {
+                \Log::warning("API failed for trade execution ({$asset->symbol}): " . $e->getMessage());
             }
-        } catch (\Exception $e) {
-            \Log::warning("API failed for trade execution ({$asset->symbol}): " . $e->getMessage());
-        }
+            return null;
+        });
+
+        if ($apiPrice !== null) return $apiPrice;
 
         // Fallback to database historical price if API fails
         $latestPrice = HistoricalPrice::where('asset_id', $asset->id)
