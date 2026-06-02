@@ -90,6 +90,7 @@ const sendMessage = async () => {
       // If action requires portfolio reload
       if (res.data.action === 'reload_portfolio') {
         store.fetchPortfolio();
+        store.addNotification('success', 'J.A.R.V.I.S Order Executed Successfully');
       }
     }, 800);
 
